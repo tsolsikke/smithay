@@ -626,8 +626,12 @@ mod tests {
     const GET_TOPLEVEL: u16 = 1;
     /// xdg_surface.get_popup
     const GET_POPUP: u16 = 2;
+    /// xdg_surface.set_window_geometry
+    const SET_WINDOW_GEOMETRY: u16 = 3;
     /// xdg_wm_base.error.invalid_popup_parent
     const INVALID_POPUP_PARENT: u32 = 3;
+    /// xdg_surface.error.invalid_size
+    const INVALID_SIZE: u32 = 5;
 
     /// The globals a shell client binds, and a positioner for popups.
     struct Shell {
@@ -714,5 +718,41 @@ mod tests {
         let second = shell.xdg_surface(&mut server, &mut client);
         shell.get_popup(&mut server, &mut client, second, first);
         assert_eq!(client.protocol_error(), None);
+    }
+
+    /// A toplevel window with the window geometry `geometry` (x, y, width, height). Returns the
+    /// xdg_surface id.
+    fn window_with_geometry(server: &mut Server, client: &mut RawClient, geometry: [i32; 4]) -> u32 {
+        let shell = Shell::new(server, client);
+        let window = shell.xdg_surface(server, client);
+        let toplevel = client.next_new_id();
+        client.send(window, GET_TOPLEVEL, &[toplevel]);
+        client.send(window, SET_WINDOW_GEOMETRY, &geometry.map(|value| value as u32));
+        server.roundtrip();
+        window
+    }
+
+    #[test]
+    fn a_window_geometry_with_a_size_of_0_or_less_is_refused() {
+        for geometry in [[0, 0, 0, 10], [0, 0, 10, 0], [0, 0, -1, 10], [0, 0, 10, i32::MIN]] {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            let window = window_with_geometry(&mut server, &mut client, geometry);
+            assert_eq!(
+                client.protocol_error(),
+                Some((window, INVALID_SIZE)),
+                "{geometry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_geometry_with_a_positive_size_is_accepted() {
+        for geometry in [[0, 0, 1, 1], [-5, -5, 300, 200], [0, 0, i32::MAX, i32::MAX]] {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            window_with_geometry(&mut server, &mut client, geometry);
+            assert_eq!(client.protocol_error(), None, "{geometry:?}");
+        }
     }
 }
