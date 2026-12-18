@@ -556,6 +556,14 @@ mod tests {
     const TEXT_INPUT_COMMIT: u16 = 7;
     const TEXT_INPUT_PREEDIT_STRING: u16 = 2;
     const TEXT_INPUT_DONE: u16 = 5;
+    /// zwp_text_input_v3.set_text_change_cause
+    const TEXT_INPUT_SET_TEXT_CHANGE_CAUSE: u16 = 4;
+    /// zwp_text_input_v3.set_content_type
+    const TEXT_INPUT_SET_CONTENT_TYPE: u16 = 5;
+    /// zwp_input_method_v2.text_change_cause
+    const INPUT_METHOD_TEXT_CHANGE_CAUSE: u16 = 3;
+    /// zwp_input_method_v2.content_type
+    const INPUT_METHOD_CONTENT_TYPE: u16 = 4;
 
     fn string_arg(text: &str) -> Vec<u8> {
         let mut bytes = text.as_bytes().to_vec();
@@ -681,5 +689,41 @@ mod tests {
             .map(|&(_, opcode, _)| opcode)
             .collect();
         assert_eq!(text_input_events, [TEXT_INPUT_DONE], "{events:?}");
+    }
+
+    #[test]
+    fn unknown_content_type_and_change_cause_values_reach_the_input_method_as_known_ones() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let (input_method, text_input, _) = an_active_input_method(&mut server, &mut client);
+
+        // hidden_text with a bit no version of the protocol defines, a purpose past the last one,
+        // and a change cause past the last one.
+        let mut args = 0x8000_0040u32.to_ne_bytes().to_vec();
+        args.extend_from_slice(&99u32.to_ne_bytes());
+        client.send(text_input, TEXT_INPUT_SET_CONTENT_TYPE, &args);
+        client.send(text_input, TEXT_INPUT_SET_TEXT_CHANGE_CAUSE, &99u32.to_ne_bytes());
+        client.send(text_input, TEXT_INPUT_COMMIT, &[]);
+        server.roundtrip();
+
+        // The unknown bit is dropped, the purpose becomes normal and the cause becomes other.
+        let events = client.events();
+        let event = |opcode: u16| {
+            events
+                .iter()
+                .find(|&&(object, op, _)| (object, op) == (input_method, opcode))
+                .map(|(_, _, body)| body.clone())
+                .unwrap_or_else(|| panic!("no event {opcode} for the input method: {events:?}"))
+        };
+        let content_type = event(INPUT_METHOD_CONTENT_TYPE);
+        assert_eq!(
+            (
+                u32::from_ne_bytes(content_type[0..4].try_into().unwrap()),
+                u32::from_ne_bytes(content_type[4..8].try_into().unwrap())
+            ),
+            (0x40, 0)
+        );
+        let cause = event(INPUT_METHOD_TEXT_CHANGE_CAUSE);
+        assert_eq!(u32::from_ne_bytes(cause[0..4].try_into().unwrap()), 1);
     }
 }
