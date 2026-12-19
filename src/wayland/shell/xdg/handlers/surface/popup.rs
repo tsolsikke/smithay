@@ -9,7 +9,10 @@ use crate::{
     },
 };
 
-use wayland_protocols::xdg::shell::server::xdg_popup::{self, XdgPopup};
+use wayland_protocols::xdg::shell::server::{
+    xdg_popup::{self, XdgPopup},
+    xdg_wm_base,
+};
 
 use wayland_server::{backend::ClientId, DataInit, Dispatch, DisplayHandle, Resource};
 
@@ -33,6 +36,21 @@ where
     ) {
         match request {
             xdg_popup::Request::Destroy => {
+                // Only the topmost popup can be destroyed: a popup with a child popup that is
+                // still alive (and has it as its parent) is not. Otherwise the children would keep
+                // pointing to this surface, and a later get_popup on it could move them deeper.
+                let has_child = state.xdg_shell_state().known_popups.iter().any(|other| {
+                    other.alive()
+                        && other.shell_surface.id() != popup.id()
+                        && other.get_parent_surface().as_ref() == Some(&data.wl_surface)
+                });
+                if has_child {
+                    data.wm_base.post_error(
+                        xdg_wm_base::Error::NotTheTopmostPopup,
+                        "xdg_popup was destroyed while it was not the topmost popup",
+                    );
+                    return;
+                }
                 if let Some(surface_data) = data.xdg_surface.data::<XdgSurfaceUserData>() {
                     surface_data.has_active_role.store(false, Ordering::Release);
                 }

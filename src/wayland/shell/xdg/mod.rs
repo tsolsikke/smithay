@@ -448,9 +448,22 @@ xdg_role!(
         /// mapped.
         pub committed: bool,
 
+        /// Whether the popup was refused a place among the popups: its parent chain would be
+        /// deeper than [`MAX_POPUP_DEPTH`], or its parent is a popup that was refused or whose
+        /// xdg_popup is gone. Such a popup has no parent and is never given one later (not by
+        /// zwlr_layer_surface_v1.get_popup either); the compositor is expected to send it
+        /// popup_done.
+        pub refused: bool,
+
         popup_handle: Option<xdg_popup::XdgPopup>
     }
 );
+
+/// The deepest a popup can be, where a popup whose parent is a toplevel (or a layer surface) is at
+/// depth one. A popup that would be deeper is refused (see
+/// [`XdgPopupSurfaceRoleAttributes::refused`]), so that walking up the parent chain of any popup
+/// takes at most this many steps.
+pub const MAX_POPUP_DEPTH: usize = 32;
 
 /// Data associated with XDG popup surface  
 ///
@@ -1790,6 +1803,17 @@ impl PopupSurface {
     #[inline]
     pub fn alive(&self) -> bool {
         self.wl_surface.alive() && self.shell_surface.alive()
+    }
+
+    /// Whether this popup was refused a place among the popups (see
+    /// [`XdgPopupSurfaceRoleAttributes::refused`]).
+    pub fn is_refused(&self) -> bool {
+        compositor::with_states(&self.wl_surface, |states| {
+            states
+                .data_map
+                .get::<XdgPopupSurfaceData>()
+                .is_some_and(|data| data.lock().unwrap().refused)
+        })
     }
 
     /// Gets a reference of the parent WlSurface of

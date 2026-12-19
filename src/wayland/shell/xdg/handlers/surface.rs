@@ -10,7 +10,7 @@ use crate::{
     utils::{Rectangle, Serial},
     wayland::{
         compositor,
-        shell::xdg::{PopupState, XdgShellState, XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE},
+        shell::xdg::{PopupState, XdgShellState, MAX_POPUP_DEPTH, XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE},
     },
 };
 
@@ -89,6 +89,15 @@ where
                 }
             }
             xdg_surface::Request::GetToplevel { id } => {
+                // An xdg_surface has at most one role object at a time.
+                if data.has_active_role.load(Ordering::Acquire) {
+                    xdg_surface.post_error(
+                        xdg_surface::Error::AlreadyConstructed,
+                        "the xdg_surface already has a role object",
+                    );
+                    return;
+                }
+
                 // We now can assign a role to the surface
                 let surface = &data.wl_surface;
                 let shell = &data.wm_base;
@@ -160,7 +169,17 @@ where
                     .lock()
                     .unwrap();
 
-                let parent_surface = parent.map(|parent| {
+                // An xdg_surface has at most one role object at a time. A second get_popup would
+                // also move the popup (and the popups above it) under another parent.
+                if data.has_active_role.load(Ordering::Acquire) {
+                    xdg_surface.post_error(
+                        xdg_surface::Error::AlreadyConstructed,
+                        "the xdg_surface already has a role object",
+                    );
+                    return;
+                }
+
+                let mut parent_surface = parent.as_ref().map(|parent| {
                     let parent_data = parent.data::<XdgSurfaceUserData>().unwrap();
                     parent_data.wl_surface.clone()
                 });
@@ -169,22 +188,41 @@ where
                 let surface = &data.wl_surface;
                 let shell = &data.wm_base;
 
-                // A popup that is its own parent, or the parent of one of its ancestors, would make
-                // the parent chain a cycle, and walking it (find_popup_root_surface and the like)
-                // would never end.
-                if parent_surface
-                    .as_ref()
-                    .is_some_and(|parent| is_in_parent_chain(surface, parent))
-                {
-                    shell.post_error(
-                        xdg_wm_base::Error::InvalidPopupParent,
-                        "the parent of a popup must not be the popup itself or one of its children",
-                    );
-                    return;
+                let mut refused = false;
+                if let (Some(parent), Some(parent_surface_ref)) = (parent.as_ref(), parent_surface.as_ref()) {
+                    match check_popup_parent(surface, parent, parent_surface_ref) {
+                        PopupParent::Valid => {}
+                        // A popup that is its own parent, or the parent of one of its ancestors,
+                        // would make the parent chain a cycle, and walking it
+                        // (find_popup_root_surface and the like) would never end.
+                        PopupParent::Cycle => {
+                            shell.post_error(
+                                xdg_wm_base::Error::InvalidPopupParent,
+                                "the parent of a popup must not be the popup itself or one of its children",
+                            );
+                            return;
+                        }
+                        // A parent without a role could get one later, deep in another popup
+                        // tree, and take this popup (and the popups above it) along.
+                        PopupParent::NoRole => {
+                            shell.post_error(
+                                xdg_wm_base::Error::InvalidPopupParent,
+                                "the parent of a popup must have a role",
+                            );
+                            return;
+                        }
+                        // Not an error: the popup is created without a parent, marked as refused,
+                        // and the compositor sends it popup_done.
+                        PopupParent::Refused => {
+                            parent_surface = None;
+                            refused = true;
+                        }
+                    }
                 }
 
                 let attributes = XdgPopupSurfaceRoleAttributes {
                     parent: parent_surface,
+                    refused,
                     server_pending: Some(PopupState {
                         // Set the positioner data as the popup geometry
                         geometry: positioner_data.get_geometry(),
@@ -354,26 +392,77 @@ where
     }
 }
 
-/// Whether `surface` is `parent` or one of the popup parents above it.
+/// What a requested popup parent would make of the popup tree.
+enum PopupParent {
+    /// The popup can be added under the parent.
+    Valid,
+    /// The parent is the popup itself or one of its children.
+    Cycle,
+    /// The parent has no role.
+    NoRole,
+    /// The popup would be deeper than [`MAX_POPUP_DEPTH`], or the parent is a popup that was
+    /// refused or whose xdg_popup is gone.
+    Refused,
+}
+
+/// Checks the parent `parent` (with the wl_surface `parent_surface`) of the new popup `surface`.
 ///
-/// The parent chain that already exists has no cycle (this check keeps it so), so the walk ends.
-fn is_in_parent_chain(surface: &wl_surface::WlSurface, parent: &wl_surface::WlSurface) -> bool {
-    let mut current = Some(parent.clone());
-    while let Some(ancestor) = current {
-        if ancestor == *surface {
-            return true;
+/// Walks up the parent chain at most [`MAX_POPUP_DEPTH`] steps. When the walk stops at the limit,
+/// the result is [`PopupParent::Refused`], never [`PopupParent::Valid`]: a cycle further up has not
+/// been ruled out. The parent chains that exist are never deeper than the limit (this check, the
+/// already_constructed check of get_popup, and the not_the_topmost_popup check of
+/// xdg_popup.destroy keep it so), so a cycle is always found within the limit.
+fn check_popup_parent(
+    surface: &wl_surface::WlSurface,
+    parent: &xdg_surface::XdgSurface,
+    parent_surface: &wl_surface::WlSurface,
+) -> PopupParent {
+    if parent_surface == surface {
+        return PopupParent::Cycle;
+    }
+    match compositor::get_role(parent_surface) {
+        None => return PopupParent::NoRole,
+        Some(XDG_POPUP_ROLE) => {
+            let alive = parent
+                .data::<XdgSurfaceUserData>()
+                .is_some_and(|data| data.has_active_role.load(Ordering::Acquire));
+            if !alive {
+                return PopupParent::Refused;
+            }
         }
-        if compositor::get_role(&ancestor) != Some(XDG_POPUP_ROLE) {
-            return false;
+        Some(_) => return PopupParent::Valid,
+    }
+    let mut current = parent_surface.clone();
+    let mut depth = 0;
+    loop {
+        if current == *surface {
+            return PopupParent::Cycle;
         }
-        current = compositor::with_states(&ancestor, |states| {
+        if compositor::get_role(&current) != Some(XDG_POPUP_ROLE) {
+            return PopupParent::Valid;
+        }
+        let (refused, next) = compositor::with_states(&current, |states| {
             states
                 .data_map
                 .get::<XdgPopupSurfaceData>()
-                .and_then(|data| data.lock().unwrap().parent.clone())
+                .map(|data| {
+                    let data = data.lock().unwrap();
+                    (data.refused, data.parent.clone())
+                })
+                .unwrap_or((false, None))
         });
+        if refused {
+            return PopupParent::Refused;
+        }
+        depth += 1;
+        if depth >= MAX_POPUP_DEPTH {
+            return PopupParent::Refused;
+        }
+        match next {
+            Some(next) => current = next,
+            None => return PopupParent::Valid,
+        }
     }
-    false
 }
 
 /// User data of xdg toplevel surface
@@ -666,13 +755,75 @@ mod tests {
             xdg_surface
         }
 
-        /// xdg_surface.get_popup with the parent `parent` (an xdg_surface id).
-        fn get_popup(&self, server: &mut Server, client: &mut RawClient, xdg_surface: u32, parent: u32) {
+        /// xdg_surface.get_popup with the parent `parent` (an xdg_surface id). Returns the
+        /// xdg_popup id.
+        fn get_popup(
+            &self,
+            server: &mut Server,
+            client: &mut RawClient,
+            xdg_surface: u32,
+            parent: u32,
+        ) -> u32 {
             let popup = client.next_new_id();
             client.send(xdg_surface, GET_POPUP, &[popup, parent, self.positioner]);
             server.roundtrip();
+            popup
+        }
+
+        /// A toplevel window. Returns its xdg_surface id.
+        fn window(&self, server: &mut Server, client: &mut RawClient) -> u32 {
+            let window = self.xdg_surface(server, client);
+            let toplevel = client.next_new_id();
+            client.send(window, GET_TOPLEVEL, &[toplevel]);
+            server.roundtrip();
+            window
+        }
+
+        /// A new popup (and its xdg_surface) under `parent`. Returns (xdg_surface id, xdg_popup id).
+        fn popup(&self, server: &mut Server, client: &mut RawClient, parent: u32) -> (u32, u32) {
+            let xdg_surface = self.xdg_surface(server, client);
+            let popup = self.get_popup(server, client, xdg_surface, parent);
+            (xdg_surface, popup)
+        }
+
+        /// A chain of `n` popups, the first under `parent`. Returns their (xdg_surface id,
+        /// xdg_popup id), from the bottom.
+        fn chain(
+            &self,
+            server: &mut Server,
+            client: &mut RawClient,
+            parent: u32,
+            n: usize,
+        ) -> Vec<(u32, u32)> {
+            let mut popups: Vec<(u32, u32)> = Vec::new();
+            for _ in 0..n {
+                let parent = popups.last().map_or(parent, |&(xdg_surface, _)| xdg_surface);
+                popups.push(self.popup(server, client, parent));
+            }
+            popups
         }
     }
+
+    /// The server side of the client's xdg_popup `popup`: whether it was refused, and whether it
+    /// has a parent.
+    fn refused_and_parent(server: &Server, popup: u32) -> (bool, bool) {
+        let surface = server
+            .state
+            .xdg_shell_state
+            .popup_surfaces()
+            .iter()
+            .find(|surface| surface.xdg_popup().id().protocol_id() == popup)
+            .expect("the popup on the server side")
+            .clone();
+        (surface.is_refused(), surface.get_parent_surface().is_some())
+    }
+
+    /// xdg_popup.destroy
+    const POPUP_DESTROY: u16 = 0;
+    /// xdg_surface.error.already_constructed
+    const ALREADY_CONSTRUCTED: u32 = 2;
+    /// xdg_wm_base.error.not_the_topmost_popup
+    const NOT_THE_TOPMOST_POPUP: u32 = 2;
 
     #[test]
     fn a_popup_that_is_its_own_parent_is_refused() {
@@ -688,21 +839,105 @@ mod tests {
     }
 
     #[test]
-    fn popups_that_would_be_parents_of_each_other_are_refused() {
+    fn a_popup_parent_without_a_role_is_refused() {
+        // This also refuses popups that would be parents of each other: the first step of making
+        // two of them (a popup under an xdg_surface without a role) is refused already.
         let mut server = Server::new();
         let mut client = server.connect();
         let shell = Shell::new(&mut server, &mut client);
         let first = shell.xdg_surface(&mut server, &mut client);
         let second = shell.xdg_surface(&mut server, &mut client);
-        // The second has no role yet, so the first popup is still fine.
         shell.get_popup(&mut server, &mut client, first, second);
-        assert_eq!(client.protocol_error(), None);
-        // Now the second would be a child of the first and its parent at the same time.
-        shell.get_popup(&mut server, &mut client, second, first);
         assert_eq!(
             client.protocol_error(),
             Some((shell.wm_base, INVALID_POPUP_PARENT))
         );
+    }
+
+    #[test]
+    fn popups_up_to_the_depth_limit_are_added_and_deeper_ones_are_refused() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let window = shell.window(&mut server, &mut client);
+        // Depth 1 to MAX_POPUP_DEPTH + 2: the last two are refused, without a protocol error.
+        let popups = shell.chain(&mut server, &mut client, window, MAX_POPUP_DEPTH + 2);
+        assert_eq!(client.protocol_error(), None);
+        for (depth, &(_, popup)) in (1..).zip(&popups) {
+            let expected = if depth <= MAX_POPUP_DEPTH {
+                (false, true)
+            } else {
+                (true, false)
+            };
+            assert_eq!(refused_and_parent(&server, popup), expected, "depth {depth}");
+        }
+    }
+
+    #[test]
+    fn a_second_role_object_on_an_xdg_surface_is_refused() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let window = shell.window(&mut server, &mut client);
+        let (xdg_surface, _) = shell.popup(&mut server, &mut client, window);
+        shell.get_popup(&mut server, &mut client, xdg_surface, window);
+        assert_eq!(client.protocol_error(), Some((xdg_surface, ALREADY_CONSTRUCTED)));
+
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let window = shell.window(&mut server, &mut client);
+        let toplevel = client.next_new_id();
+        client.send(window, GET_TOPLEVEL, &[toplevel]);
+        server.roundtrip();
+        assert_eq!(client.protocol_error(), Some((window, ALREADY_CONSTRUCTED)));
+    }
+
+    #[test]
+    fn a_popup_with_a_child_popup_cannot_be_destroyed() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let window = shell.window(&mut server, &mut client);
+        let popups = shell.chain(&mut server, &mut client, window, 2);
+        client.send(popups[0].1, POPUP_DESTROY, &[]);
+        server.roundtrip();
+        assert_eq!(
+            client.protocol_error(),
+            Some((shell.wm_base, NOT_THE_TOPMOST_POPUP))
+        );
+
+        // From the top down is fine, and the xdg_surface can then get a popup again.
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let window = shell.window(&mut server, &mut client);
+        let popups = shell.chain(&mut server, &mut client, window, 2);
+        client.send(popups[1].1, POPUP_DESTROY, &[]);
+        client.send(popups[0].1, POPUP_DESTROY, &[]);
+        server.roundtrip();
+        let again = shell.get_popup(&mut server, &mut client, popups[0].0, window);
+        assert_eq!(client.protocol_error(), None);
+        assert_eq!(refused_and_parent(&server, again), (false, true));
+    }
+
+    #[test]
+    fn popups_under_a_refused_popup_or_a_destroyed_one_are_refused() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let window = shell.window(&mut server, &mut client);
+        let popups = shell.chain(&mut server, &mut client, window, MAX_POPUP_DEPTH + 1);
+        // Under the refused popup at the top.
+        let (_, child) = shell.popup(&mut server, &mut client, popups[MAX_POPUP_DEPTH].0);
+        assert_eq!(refused_and_parent(&server, child), (true, false));
+        // Under a popup whose xdg_popup was destroyed (its xdg_surface is still there).
+        let (gone, gone_popup) = shell.popup(&mut server, &mut client, window);
+        client.send(gone_popup, POPUP_DESTROY, &[]);
+        server.roundtrip();
+        let (_, child) = shell.popup(&mut server, &mut client, gone);
+        assert_eq!(refused_and_parent(&server, child), (true, false));
+        assert_eq!(client.protocol_error(), None);
     }
 
     #[test]

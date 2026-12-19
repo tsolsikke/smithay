@@ -299,15 +299,23 @@ where
                     .data::<crate::wayland::shell::xdg::XdgShellSurfaceUserData>()
                     .unwrap();
 
-                compositor::with_states(&data.wl_surface, move |states| {
-                    states
+                // A refused popup (see XdgPopupSurfaceRoleAttributes::refused) is never given a
+                // parent.
+                let refused = compositor::with_states(&data.wl_surface, move |states| {
+                    let mut attributes = states
                         .data_map
                         .get::<XdgPopupSurfaceData>()
                         .unwrap()
                         .lock()
-                        .unwrap()
-                        .parent = Some(parent_surface);
+                        .unwrap();
+                    if !attributes.refused {
+                        attributes.parent = Some(parent_surface);
+                    }
+                    attributes.refused
                 });
+                if refused {
+                    return;
+                }
 
                 WlrLayerShellHandler::new_popup(
                     state,
