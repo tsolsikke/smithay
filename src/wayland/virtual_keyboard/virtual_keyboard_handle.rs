@@ -186,8 +186,17 @@ where
         return;
     }
 
+    // The size comes from the client, and xkbcommon maps `size` bytes of the file and reads
+    // `size - 1` of them: a size of 0 makes it read far past the mapping (SIGSEGV), and a size
+    // past the end of the file makes it read pages the file does not have (SIGBUS). Both would
+    // stop the compositor. The protocol has no error for this, so the keymap is ignored like
+    // one that does not compile.
+    if !keymap_size_fits(&fd, size) {
+        return;
+    }
+
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    // SAFETY: we can map the keymap into the memory.
+    // SAFETY: we can map the keymap into the memory, and `size` is within the file.
     let new_keymap = match unsafe {
         xkb::Keymap::new_from_fd(
             &context,
@@ -216,4 +225,23 @@ where
         keymap: KeymapFile::new(&new_keymap),
         state: xkb::State::new(&new_keymap),
     });
+}
+
+/// Whether a keymap of `size` bytes can be read from `fd`: the size is not 0, and the file is at
+/// least that long.
+///
+/// The client can still shrink the file between this check and the read; that is not handled.
+fn keymap_size_fits(fd: &OwnedFd, size: usize) -> bool {
+    let file_size = match rustix::fs::fstat(fd) {
+        Ok(stat) => stat.st_size,
+        Err(err) => {
+            debug!("Could not stat the keymap: {err:?}");
+            return false;
+        }
+    };
+    let fits = size > 0 && u64::try_from(file_size).is_ok_and(|file_size| size as u64 <= file_size);
+    if !fits {
+        debug!(size, file_size, "Keymap size does not fit the keymap file");
+    }
+    fits
 }
