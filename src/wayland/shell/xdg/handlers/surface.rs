@@ -747,10 +747,28 @@ mod tests {
 
         /// A new wl_surface and its xdg_surface (without a role yet). Returns the xdg_surface id.
         fn xdg_surface(&self, server: &mut Server, client: &mut RawClient) -> u32 {
+            self.surface_and_xdg_surface(server, client).1
+        }
+
+        /// A new wl_surface and its xdg_surface (without a role yet). Returns (wl_surface id,
+        /// xdg_surface id).
+        fn surface_and_xdg_surface(&self, server: &mut Server, client: &mut RawClient) -> (u32, u32) {
             let surface = client.next_new_id();
             client.send(self.compositor, CREATE_SURFACE, &[surface]);
+            let xdg_surface = self.get_xdg_surface(server, client, self.wm_base, surface);
+            (surface, xdg_surface)
+        }
+
+        /// xdg_wm_base.get_xdg_surface for `surface` on `wm_base`. Returns the xdg_surface id.
+        fn get_xdg_surface(
+            &self,
+            server: &mut Server,
+            client: &mut RawClient,
+            wm_base: u32,
+            surface: u32,
+        ) -> u32 {
             let xdg_surface = client.next_new_id();
-            client.send(self.wm_base, GET_XDG_SURFACE, &[xdg_surface, surface]);
+            client.send(wm_base, GET_XDG_SURFACE, &[xdg_surface, surface]);
             server.roundtrip();
             xdg_surface
         }
@@ -989,5 +1007,109 @@ mod tests {
             window_with_geometry(&mut server, &mut client, geometry);
             assert_eq!(client.protocol_error(), None, "{geometry:?}");
         }
+    }
+
+    /// xdg_wm_base.error.role
+    const ROLE: u32 = 0;
+    /// wl_surface.destroy
+    const SURFACE_DESTROY: u16 = 0;
+    /// xdg_surface.destroy
+    const XDG_SURFACE_DESTROY: u16 = 0;
+    /// xdg_toplevel.destroy
+    const TOPLEVEL_DESTROY: u16 = 0;
+    /// wl_subcompositor.get_subsurface
+    const GET_SUBSURFACE: u16 = 1;
+
+    #[test]
+    fn a_second_xdg_surface_for_a_surface_is_refused() {
+        // A toplevel's surface: a second xdg_toplevel would be the second window of one surface.
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let (surface, window) = shell.surface_and_xdg_surface(&mut server, &mut client);
+        let toplevel = client.next_new_id();
+        client.send(window, GET_TOPLEVEL, &[toplevel]);
+        server.roundtrip();
+        shell.get_xdg_surface(&mut server, &mut client, shell.wm_base, surface);
+        assert_eq!(client.protocol_error(), Some((shell.wm_base, ROLE)));
+
+        // The same, without a role yet, and through another xdg_wm_base.
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let other_wm_base = client.bind("xdg_wm_base", 1);
+        let (surface, _) = shell.surface_and_xdg_surface(&mut server, &mut client);
+        shell.get_xdg_surface(&mut server, &mut client, other_wm_base, surface);
+        assert_eq!(client.protocol_error(), Some((other_wm_base, ROLE)));
+
+        // A popup's surface: a second xdg_popup could move the popups above it under the top of
+        // another chain, deeper than the limit.
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let window = shell.window(&mut server, &mut client);
+        shell.chain(&mut server, &mut client, window, MAX_POPUP_DEPTH - 1);
+        let (bottom_surface, bottom) = shell.surface_and_xdg_surface(&mut server, &mut client);
+        shell.get_popup(&mut server, &mut client, bottom, window);
+        shell.chain(&mut server, &mut client, bottom, MAX_POPUP_DEPTH - 2);
+        assert_eq!(client.protocol_error(), None);
+        shell.get_xdg_surface(&mut server, &mut client, shell.wm_base, bottom_surface);
+        assert_eq!(client.protocol_error(), Some((shell.wm_base, ROLE)));
+    }
+
+    #[test]
+    fn an_xdg_surface_for_a_surface_with_another_role_is_refused() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let subcompositor = client.bind("wl_subcompositor", 1);
+        let parent = client.next_new_id();
+        client.send(shell.compositor, CREATE_SURFACE, &[parent]);
+        let surface = client.next_new_id();
+        client.send(shell.compositor, CREATE_SURFACE, &[surface]);
+        let subsurface = client.next_new_id();
+        client.send(subcompositor, GET_SUBSURFACE, &[subsurface, surface, parent]);
+        server.roundtrip();
+        assert_eq!(client.protocol_error(), None);
+        shell.get_xdg_surface(&mut server, &mut client, shell.wm_base, surface);
+        assert_eq!(client.protocol_error(), Some((shell.wm_base, ROLE)));
+    }
+
+    #[test]
+    fn a_surface_gets_an_xdg_surface_again_after_the_old_one_is_destroyed() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let (surface, window) = shell.surface_and_xdg_surface(&mut server, &mut client);
+        let toplevel = client.next_new_id();
+        client.send(window, GET_TOPLEVEL, &[toplevel]);
+        client.send(toplevel, TOPLEVEL_DESTROY, &[]);
+        client.send(window, XDG_SURFACE_DESTROY, &[]);
+        server.roundtrip();
+        let again = shell.get_xdg_surface(&mut server, &mut client, shell.wm_base, surface);
+        let toplevel = client.next_new_id();
+        client.send(again, GET_TOPLEVEL, &[toplevel]);
+        server.roundtrip();
+        assert_eq!(client.protocol_error(), None);
+    }
+
+    #[test]
+    fn a_popup_whose_child_lost_its_surface_cannot_be_destroyed() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let shell = Shell::new(&mut server, &mut client);
+        let window = shell.window(&mut server, &mut client);
+        let (parent, parent_popup) = shell.popup(&mut server, &mut client, window);
+        let (child_surface, child) = shell.surface_and_xdg_surface(&mut server, &mut client);
+        shell.get_popup(&mut server, &mut client, child, parent);
+        client.send(child_surface, SURFACE_DESTROY, &[]);
+        server.roundtrip();
+        assert_eq!(client.protocol_error(), None);
+        client.send(parent_popup, POPUP_DESTROY, &[]);
+        server.roundtrip();
+        assert_eq!(
+            client.protocol_error(),
+            Some((shell.wm_base, NOT_THE_TOPMOST_POPUP))
+        );
     }
 }

@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use crate::{
     input::SeatHandler,
-    utils::Serial,
+    utils::{IsAlive, Serial},
     wayland::{
         compositor,
         shell::xdg::{SurfaceCachedState, XdgPopupSurfaceData, XdgPositionerUserData},
@@ -39,8 +39,10 @@ where
                 // Only the topmost popup can be destroyed: a popup with a child popup that is
                 // still alive (and has it as its parent) is not. Otherwise the children would keep
                 // pointing to this surface, and a later get_popup on it could move them deeper.
+                // A child counts while its xdg_popup is there, even when its wl_surface was
+                // destroyed first.
                 let has_child = state.xdg_shell_state().known_popups.iter().any(|other| {
-                    other.alive()
+                    other.shell_surface.alive()
                         && other.shell_surface.id() != popup.id()
                         && other.get_parent_surface().as_ref() == Some(&data.wl_surface)
                 });
